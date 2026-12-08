@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -20,7 +21,9 @@ public partial class MainWindow : Window
     private IndicF5Engine? _engine;
     private CancellationTokenSource? _cts;
     private Task? _generationTask;
+    private bool _isLoadingModels;
     private bool _closePending;
+    private bool _isClosed;
     private float[]? _generatedAudio;
     private int _generatedSampleRate;
     private string? _generatedWavPath;
@@ -47,8 +50,16 @@ public partial class MainWindow : Window
 
     private void WireSliderSeeking()
     {
-        SliderPosition.PreviewMouseDown += (_, _) => _isUserDragging = true;
-        SliderPosition.PreviewMouseUp += (_, _) => FinishSliderDrag();
+        SliderPosition.PreviewMouseDown += (_, e) =>
+        {
+            if (e.ChangedButton == MouseButton.Left)
+                _isUserDragging = true;
+        };
+        SliderPosition.PreviewMouseUp += (_, e) =>
+        {
+            if (e.ChangedButton == MouseButton.Left && _isUserDragging)
+                FinishSliderDrag();
+        };
         SliderPosition.LostMouseCapture += (_, _) =>
         {
             if (_isUserDragging)
@@ -113,6 +124,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _isClosed = true;
         _playbackTimer?.Stop();
         _genPlayer.Dispose();
         _refPlayer.Dispose();
@@ -237,23 +249,35 @@ public partial class MainWindow : Window
         {
             TxtStatus.Text = "⚠ Models directory not found. Place ONNX models in the 'Models' folder.";
             AppendLog("ERROR: Models directory not found.");
+            SetStageBadge("NO MODELS", Color.FromRgb(255, 107, 107));
             BtnGenerate.IsEnabled = false;
             return;
         }
 
+        _isLoadingModels = true;
         BtnGenerate.IsEnabled = false;
+        BtnClear.IsEnabled = false;
         TxtStatus.Text = "Loading ONNX models (this may take a moment)...";
         SetStageBadge("LOADING", Color.FromRgb(157, 107, 255));
 
         var progress = new Progress<GenerationProgress>(p =>
         {
+            if (_isClosed)
+                return;
             AppendLog(p.Message);
             TxtStatus.Text = p.Message;
         });
 
         try
         {
-            _engine = await Task.Run(() => new IndicF5Engine(modelDir, progress));
+            var loadedEngine = await Task.Run(() => new IndicF5Engine(modelDir, progress));
+            if (_isClosed)
+            {
+                loadedEngine.Dispose();
+                return;
+            }
+
+            _engine = loadedEngine;
             TxtSteps.Text = _engine.NumSteps.ToString();
             TxtStatus.Text = "✓ Models loaded — ready to generate speech.";
             SetStageBadge("READY", Color.FromRgb(107, 203, 119));
@@ -261,10 +285,18 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (_isClosed)
+                return;
             AppendLog($"ERROR loading models: {ex.Message}");
             TxtStatus.Text = $"✗ Failed to load models: {ex.Message}";
             SetStageBadge("ERROR", Color.FromRgb(255, 107, 107));
             BtnGenerate.IsEnabled = false;
+        }
+        finally
+        {
+            _isLoadingModels = false;
+            if (!_isClosed)
+                BtnClear.IsEnabled = true;
         }
     }
 
@@ -441,7 +473,7 @@ public partial class MainWindow : Window
 
     private void BtnClear_Click(object sender, RoutedEventArgs e)
     {
-        if (_generationTask is { IsCompleted: false })
+        if (_isLoadingModels || _generationTask is { IsCompleted: false })
             return;
 
         ResetOutputForNewRun();
@@ -450,12 +482,21 @@ public partial class MainWindow : Window
         TxtOverallPercent.Text = "0%";
         TxtBatchStepInfo.Text = "Ready to synthesize.";
         TxtTimeMetrics.Text = "";
-        SetStageBadge("READY", Color.FromRgb(107, 203, 119));
 
         ClearLog();
         AppendLog("Session cleared and reset. Ready for new input.");
 
-        TxtStatus.Text = "Ready — Enter text to begin.";
+        if (_engine != null)
+        {
+            SetStageBadge("READY", Color.FromRgb(107, 203, 119));
+            TxtStatus.Text = "Ready — Enter text to begin.";
+        }
+        else
+        {
+            SetStageBadge("NO MODELS", Color.FromRgb(255, 107, 107));
+            TxtStatus.Text = "⚠ Models not loaded.";
+        }
+
         TxtInput.Focus();
     }
 
@@ -584,6 +625,9 @@ public partial class MainWindow : Window
             _playbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
             _playbackTimer.Tick += (_, _) =>
             {
+                if (_isUserDragging && Mouse.LeftButton == MouseButtonState.Released)
+                    FinishSliderDrag();
+
                 if (_genPlayer.State != PlaybackState.Stopped && !_isUserDragging)
                 {
                     double pos = _genPlayer.CurrentTime.TotalSeconds;
@@ -614,6 +658,9 @@ public partial class MainWindow : Window
     {
         if (_isUpdatingSlider)
             return;
+
+        if (_isUserDragging && Mouse.LeftButton == MouseButtonState.Released)
+            _isUserDragging = false;
 
         TxtPlayPosition.Text = FormatTime(SliderPosition.Value);
         if (!_isUserDragging && _genPlayer.IsLoaded)

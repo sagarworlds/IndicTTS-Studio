@@ -300,7 +300,7 @@ public class IndicF5Engine : IDisposable
                 $"Reference audio is {refDurationSec:F1}s long. Use a clip of at most ~15 s so there is room to generate speech.");
 
         float bytesPerSec = refTextBytes / Math.Max(refDurationSec, 1f);
-        int maxBytes = Math.Max(PreferredMinChunkBytes, (int)(bytesPerSec * genBudgetSec * Speed));
+        int maxBytes = (int)Math.Clamp(bytesPerSec * (double)genBudgetSec * Speed, PreferredMinChunkBytes, int.MaxValue / 2);
 
         var chunks = TextChunker.Chunk(text, maxBytes);
         while (!FitsFrameBudget(chunks) && maxBytes > HardMinChunkBytes)
@@ -335,9 +335,12 @@ public class IndicF5Engine : IDisposable
         int refTextByteLen = Encoding.UTF8.GetByteCount(refText.Trim());
         int genTextByteLen = Encoding.UTF8.GetByteCount(chunk.Trim());
 
-        float speed = genTextByteLen < 10 ? 0.3f : Speed;
-        int duration = refFrames + (int)(refFrames / (float)Math.Max(refTextByteLen, 1) * genTextByteLen / speed);
-        return Math.Max(Math.Max(tokenCount, refFrames + 1) + 1, duration);
+        double speed = genTextByteLen < 10 ? 0.3 : Speed;
+        double totalFrames = refFrames + (refFrames / (double)Math.Max(refTextByteLen, 1) * genTextByteLen / speed);
+        long duration = !double.IsFinite(totalFrames) || totalFrames >= long.MaxValue
+            ? long.MaxValue
+            : (long)totalFrames;
+        return Math.Max(Math.Max((long)tokenCount, (long)refFrames + 1) + 1, duration);
     }
 
     private static Dictionary<string, string> ReadMetadata(string path)
