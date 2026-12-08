@@ -12,11 +12,7 @@ public class TextTokenizer
 {
     private readonly Dictionary<string, int> _charToId;
     private readonly Dictionary<int, string> _idToChar;
-
-    // Special token IDs
-    public int PadId { get; }
-    public int BosId { get; }
-    public int EosId { get; }
+    private readonly int _spaceId;
 
     /// <summary>
     /// Load the tokenizer from a vocab.txt file.
@@ -35,70 +31,55 @@ public class TextTokenizer
         string[] lines = File.ReadAllLines(vocabPath, Encoding.UTF8);
         for (int i = 0; i < lines.Length; i++)
         {
-            string token = lines[i].Trim();
-            if (!string.IsNullOrEmpty(token))
-            {
-                _charToId[token] = i;
-                _idToChar[i] = token;
-            }
+            // Keep whitespace tokens intact (index 0 is space ' ', plus NBSP/thin spaces).
+            string token = lines[i];
+            _charToId.TryAdd(token, i);
+            _idToChar[i] = token;
         }
 
-        // Standard special tokens (adjust if vocab has different conventions)
-        PadId = _charToId.GetValueOrDefault("[PAD]", 0);
-        BosId = _charToId.GetValueOrDefault("[BOS]", 1);
-        EosId = _charToId.GetValueOrDefault("[EOS]", 2);
-
-        Console.WriteLine($"Loaded vocabulary with {_charToId.Count} tokens from {vocabPath}");
+        _spaceId = _charToId.GetValueOrDefault(" ", 0);
     }
 
     /// <summary>
-    /// Tokenize text to integer IDs using character-level encoding.
-    /// Each character in the text is individually mapped to its vocab ID.
-    /// Unknown characters are skipped with a warning.
-    /// </summary>
-    /// <summary>
-    /// Tokenize text to integer IDs using character-level encoding.
-    /// Normalizes punctuation and whitespace, then maps each character to its vocab ID.
+    /// Tokenize text to integer IDs using Unicode scalar (Rune) encoding.
+    /// Normalizes punctuation and whitespace, then maps each scalar to its vocab ID.
     /// </summary>
     public int[] Tokenize(string text)
     {
-        // Normalize punctuation and whitespace
         string cleaned = text
-            .Replace(';', ',')
-            .Replace('“', '"')
-            .Replace('”', '"')
-            .Replace('‘', '\'')
-            .Replace('’', '\'')
+            .Replace(";", ",")
+            .Replace("“", "\"")
+            .Replace("”", "\"")
+            .Replace("‘", "'")
+            .Replace("’", "'")
+            .Replace("—", ",")
+            .Replace("–", "-")
+            .Replace("…", "...")
             .Replace('\r', ' ')
             .Replace('\n', ' ')
             .Replace('\t', ' ');
 
-        // Collapse multiple spaces
-        while (cleaned.Contains("  "))
-            cleaned = cleaned.Replace("  ", " ");
+        var ids = new List<int>(cleaned.Length);
+        bool previousWasSpace = false;
 
-        var ids = new List<int>();
-
-        foreach (char c in cleaned)
+        foreach (Rune rune in cleaned.EnumerateRunes())
         {
-            string charStr = c.ToString();
+            int id = _charToId.TryGetValue(rune.ToString(), out int mapped)
+                ? mapped
+                : _spaceId;
 
-            if (charStr == " ")
+            if (id == _spaceId)
             {
-                if (_charToId.TryGetValue(" ", out int spaceId))
-                    ids.Add(spaceId);
-                else
-                    ids.Add(0);
-            }
-            else if (_charToId.TryGetValue(charStr, out int id))
-            {
-                ids.Add(id);
+                if (previousWasSpace)
+                    continue;
+                previousWasSpace = true;
             }
             else
             {
-                // Unknown character - fallback to space token (index 0)
-                ids.Add(0);
+                previousWasSpace = false;
             }
+
+            ids.Add(id);
         }
 
         return ids.ToArray();
@@ -114,8 +95,7 @@ public class TextTokenizer
         {
             if (_idToChar.TryGetValue(id, out string? token))
             {
-                if (token != "[PAD]" && token != "[BOS]" && token != "[EOS]")
-                    sb.Append(token);
+                sb.Append(token);
             }
         }
         return sb.ToString();
@@ -124,5 +104,5 @@ public class TextTokenizer
     /// <summary>
     /// Get the vocabulary size.
     /// </summary>
-    public int VocabSize => _charToId.Count;
+    public int VocabSize => _idToChar.Count;
 }

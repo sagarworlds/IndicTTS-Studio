@@ -7,7 +7,7 @@ public record GenerationProgress(
     string Stage,        // "Loading", "Preprocessing", "Diffusion", "Decoding", "Complete"
     int CurrentStep,     // 0-based step index for diffusion (0–31)
     int TotalSteps,      // Total diffusion steps (e.g. 32)
-    int CurrentBatch,    // 1-based batch index (1..TotalBatches)
+    int CurrentBatch,    // 1-based batch index (1..TotalBatches; 0 while preparing)
     int TotalBatches,    // Total number of text chunks/batches
     string Message       // Human-readable status message
 )
@@ -21,7 +21,7 @@ public record GenerationProgress(
         {
             if (Stage == "Complete") return 100.0;
             if (TotalSteps <= 0) return 0.0;
-            if (Stage == "Preprocessing") return 5.0;
+            if (Stage == "Preprocessing") return CurrentBatch <= 0 ? 0.0 : 5.0;
             if (Stage == "Decoding") return 95.0;
             
             // Diffusion makes up 5% to 95% of the batch
@@ -38,9 +38,9 @@ public record GenerationProgress(
         get
         {
             if (Stage == "Complete") return 100.0;
-            if (TotalBatches <= 0) return 0.0;
+            if (TotalBatches <= 0 || CurrentBatch <= 0) return 0.0;
             
-            double completedBatchesFraction = Math.Max(0, CurrentBatch - 1);
+            double completedBatchesFraction = CurrentBatch - 1;
             double currentBatchFraction = BatchPercent / 100.0;
             double totalProgress = (completedBatchesFraction + currentBatchFraction) / TotalBatches;
             

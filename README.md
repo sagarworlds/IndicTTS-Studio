@@ -14,7 +14,9 @@ Based on the [ai4bharat/IndicF5](https://huggingface.co/ai4bharat/IndicF5) and [
 - **🖥️ WPF Desktop UI**:
   - Multiline text editor with Unicode font support (`Nirmala UI`, `Segoe UI`).
   - Reference audio file picker with validation & audio player (`▶ Play Ref`).
-  - Dynamic speed control (`0.5x` – `2.0x`) and diffusion steps selector (`8`, `16`, `32`).
+  - Dynamic speed control (`0.5x` – `2.0x`). The diffusion step count is fixed by the exported model
+    (read from `F5_Metadata.onnx`); to change it, re-export with `--nfe_step` (see [IMPROVEMENTS.md](IMPROVEMENTS.md)).
+  - Sentence-aware text chunking with short pauses and fades between batches.
   - Live progress bar, batch & step indicators, and ETA calculations.
   - Built-in audio playback controls with seeking slider and WAV export (`💾 Save WAV...`).
   - Session Reset button (`🔄 Clear & Reset`).

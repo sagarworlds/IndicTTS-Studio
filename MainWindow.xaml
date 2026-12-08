@@ -49,12 +49,9 @@
                 <!-- Steps -->
                 <TextBlock Text="Steps" Foreground="{StaticResource FgDimBrush}"
                            VerticalAlignment="Center" Margin="0,0,8,0" FontSize="13"/>
-                <ComboBox x:Name="CmbSteps" Width="65" SelectedIndex="2"
-                          FontSize="13" VerticalAlignment="Center">
-                    <ComboBoxItem Content="8"/>
-                    <ComboBoxItem Content="16"/>
-                    <ComboBoxItem Content="32"/>
-                </ComboBox>
+                <TextBlock x:Name="TxtSteps" Text="—" ToolTip="Fixed by the exported ONNX model (re-export to change)"
+                           Foreground="{StaticResource FgBrush}" FontSize="13"
+                           VerticalAlignment="Center" Width="36"/>
             </WrapPanel>
         </Border>
 
@@ -85,7 +82,7 @@
                     </Grid.ColumnDefinitions>
                     <TextBlock Text="Text to Synthesize" FontSize="14" FontWeight="SemiBold"
                                Foreground="{StaticResource FgBrush}" VerticalAlignment="Center"/>
-                    <Button Grid.Column="1" Content="Clear Text"
+                    <Button x:Name="BtnClearText" Grid.Column="1" Content="Clear Text"
                             Style="{StaticResource SecondaryButton}" Padding="8,2" FontSize="11"
                             Click="BtnClearText_Click" ToolTip="Clear input text"/>
                 </Grid>
@@ -117,7 +114,7 @@
                              Style="{StaticResource DarkTextBox}"
                              Text="my_voice.wav" TextChanged="TxtRefAudio_TextChanged"/>
 
-                    <Button Grid.Row="0" Grid.Column="1" Content="Browse..."
+                    <Button x:Name="BtnBrowseAudio" Grid.Row="0" Grid.Column="1" Content="Browse..."
                             Style="{StaticResource SecondaryButton}"
                             Margin="6,0,0,0" Click="BtnBrowseAudio_Click"/>
 

@@ -1,30 +1,35 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using NAudio.Wave;
-using NAudio.Wave.SampleProviders;
 
 namespace IndicF5.Net;
 
 public partial class MainWindow : Window
 {
+    private const double MinReferenceAudioSec = 0.5;
+    private const double MaxReferenceAudioSec = 19.0;
+    private const double RecommendedMaxReferenceAudioSec = 15.0;
+    private const int MaxLogLines = 500;
+
     private IndicF5Engine? _engine;
     private CancellationTokenSource? _cts;
+    private Task? _generationTask;
+    private bool _closePending;
     private float[]? _generatedAudio;
+    private int _generatedSampleRate;
     private string? _generatedWavPath;
 
-    // Generated audio playback
-    private WaveOut? _waveOut;
-    private AudioFileReader? _genAudioReader;
+    private readonly AudioPlayer _genPlayer = new();
+    private readonly AudioPlayer _refPlayer = new();
     private DispatcherTimer? _playbackTimer;
     private bool _isUserDragging;
-
-    // Reference audio playback & validation
-    private WaveOut? _refWaveOut;
-    private AudioFileReader? _refAudioReader;
+    private bool _isUpdatingSlider;
     private bool _isRefAudioValid;
 
     public MainWindow()
@@ -33,47 +38,85 @@ public partial class MainWindow : Window
         SliderSpeed.ValueChanged += (_, _) =>
             TxtSpeedValue.Text = $"{SliderSpeed.Value:F1}x";
 
-        SliderPosition.PreviewMouseDown += (_, _) => _isUserDragging = true;
-        SliderPosition.PreviewMouseUp += (_, _) =>
-        {
-            _isUserDragging = false;
-            if (_genAudioReader != null)
-            {
-                _genAudioReader.CurrentTime = TimeSpan.FromSeconds(SliderPosition.Value);
-                TxtPlayPosition.Text = FormatTime(SliderPosition.Value);
-            }
-        };
+        WireSliderSeeking();
+        WireAudioPlayers();
 
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
     }
 
+    private void WireSliderSeeking()
+    {
+        SliderPosition.PreviewMouseDown += (_, _) => _isUserDragging = true;
+        SliderPosition.PreviewMouseUp += (_, _) => FinishSliderDrag();
+        SliderPosition.LostMouseCapture += (_, _) =>
+        {
+            if (_isUserDragging)
+                FinishSliderDrag();
+        };
+    }
+
+    private void FinishSliderDrag()
+    {
+        _isUserDragging = false;
+        if (_genPlayer.IsLoaded)
+            _genPlayer.Seek(SliderPosition.Value);
+        TxtPlayPosition.Text = FormatTime(SliderPosition.Value);
+    }
+
+    private void WireAudioPlayers()
+    {
+        _genPlayer.PlaybackEnded += reachedEnd =>
+        {
+            if (Dispatcher.HasShutdownStarted)
+                return;
+            Dispatcher.BeginInvoke(() =>
+            {
+                _playbackTimer?.Stop();
+                BtnPlay.Content = "▶";
+                if (reachedEnd)
+                {
+                    SetSliderValueSafely(SliderPosition.Maximum);
+                    TxtPlayPosition.Text = TxtPlayDuration.Text;
+                }
+            });
+        };
+
+        _refPlayer.PlaybackEnded += _ =>
+        {
+            if (Dispatcher.HasShutdownStarted)
+                return;
+            Dispatcher.BeginInvoke(() => BtnPlayRefAudio.Content = "▶ Play Ref");
+        };
+    }
+
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        // Set default reference audio path
-        string defaultRef = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "my_voice.wav");
-        if (!File.Exists(defaultRef))
-            defaultRef = Path.Combine(Directory.GetCurrentDirectory(), "my_voice.wav");
-        if (!File.Exists(defaultRef))
-            defaultRef = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "IndicF5", "my_voice.wav"));
-
-        if (File.Exists(defaultRef))
-        {
-            TxtRefAudio.Text = Path.GetFullPath(defaultRef);
-        }
+        string? defaultRef = FindExistingFile("my_voice.wav", Path.Combine("..", "IndicF5", "my_voice.wav"));
+        if (defaultRef != null)
+            TxtRefAudio.Text = defaultRef;
         else
-        {
             ValidateReferenceAudio(TxtRefAudio.Text.Trim());
-        }
 
-        // Auto-load models
         await LoadModelsAsync();
     }
 
-    private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
+    private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
-        StopGeneratedPlayback();
-        StopReferencePlayback();
+        if (_generationTask is { IsCompleted: false })
+        {
+            e.Cancel = true;
+            _closePending = true;
+            BtnCancel.IsEnabled = false;
+            TxtStatus.Text = "Cancelling generation before closing...";
+            _cts?.Cancel();
+            return;
+        }
+
+        _playbackTimer?.Stop();
+        _genPlayer.Dispose();
+        _refPlayer.Dispose();
+        DeleteTempWav();
         _engine?.Dispose();
     }
 
@@ -88,7 +131,7 @@ public partial class MainWindow : Window
 
     private void ValidateReferenceAudio(string path)
     {
-        StopReferencePlayback();
+        _refPlayer.Stop();
 
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -96,8 +139,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        string fullPath = Path.IsPathRooted(path) ? path : Path.Combine(Directory.GetCurrentDirectory(), path);
-
+        string fullPath = ResolvePath(path);
         if (!File.Exists(fullPath))
         {
             SetRefAudioState(false, "✗ File not found. Please browse for a valid WAV file.", Color.FromRgb(255, 107, 107));
@@ -110,10 +152,27 @@ public partial class MainWindow : Window
             double durationSec = reader.TotalTime.TotalSeconds;
             int sampleRate = reader.WaveFormat.SampleRate;
             int channels = reader.WaveFormat.Channels;
-
             string channelStr = channels == 1 ? "Mono" : $"{channels}ch";
-            string msg = $"✓ Valid Audio: {durationSec:F2}s ({sampleRate} Hz, {channelStr})";
 
+            if (durationSec < MinReferenceAudioSec)
+            {
+                SetRefAudioState(false,
+                    $"✗ Audio too short ({durationSec:F2}s). Minimum is {MinReferenceAudioSec:F1}s.",
+                    Color.FromRgb(255, 107, 107));
+                return;
+            }
+
+            if (durationSec > MaxReferenceAudioSec)
+            {
+                SetRefAudioState(false,
+                    $"✗ Audio too long ({durationSec:F1}s). Maximum is {MaxReferenceAudioSec:F0}s (5–12s recommended).",
+                    Color.FromRgb(255, 107, 107));
+                return;
+            }
+
+            string msg = durationSec > RecommendedMaxReferenceAudioSec
+                ? $"✓ Valid Audio: {durationSec:F2}s ({sampleRate} Hz, {channelStr}) — 5–12s recommended for speed"
+                : $"✓ Valid Audio: {durationSec:F2}s ({sampleRate} Hz, {channelStr})";
             SetRefAudioState(true, msg, Color.FromRgb(107, 203, 119));
         }
         catch (Exception ex)
@@ -127,7 +186,8 @@ public partial class MainWindow : Window
         _isRefAudioValid = isValid;
         if (BtnPlayRefAudio != null)
         {
-            BtnPlayRefAudio.IsEnabled = isValid;
+            bool generating = _generationTask is { IsCompleted: false };
+            BtnPlayRefAudio.IsEnabled = isValid && !generating;
             BtnPlayRefAudio.Content = "▶ Play Ref";
         }
         if (TxtRefAudioValidation != null)
@@ -139,77 +199,29 @@ public partial class MainWindow : Window
 
     private void BtnPlayRefAudio_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isRefAudioValid) return;
+        if (!_isRefAudioValid)
+            return;
 
-        string path = TxtRefAudio.Text.Trim();
-        string fullPath = Path.IsPathRooted(path) ? path : Path.Combine(Directory.GetCurrentDirectory(), path);
-
+        string fullPath = ResolvePath(TxtRefAudio.Text.Trim());
         if (!File.Exists(fullPath))
         {
-            ValidateReferenceAudio(path);
+            ValidateReferenceAudio(fullPath);
             return;
         }
 
-        // Toggle playback
-        if (_refWaveOut?.PlaybackState == PlaybackState.Playing)
-        {
-            _refWaveOut.Pause();
-            BtnPlayRefAudio.Content = "▶ Play Ref";
-            return;
-        }
-
-        if (_refWaveOut?.PlaybackState == PlaybackState.Paused)
-        {
-            _refWaveOut.Play();
-            BtnPlayRefAudio.Content = "⏸ Pause Ref";
-            return;
-        }
-
-        // Stop generated audio playback if playing
-        StopGeneratedPlayback();
-        StopReferencePlayback();
+        if (_refPlayer.State == PlaybackState.Stopped)
+            StopGeneratedPlayback();
 
         try
         {
-            // AudioFileReader supports any bit-depth (16-bit, 24-bit, 32-bit float, WAVEX, etc.)
-            // SampleToWaveProvider16 converts the stream to standard 16-bit PCM for any sound card
-            _refAudioReader = new AudioFileReader(fullPath);
-            var waveProvider = new SampleToWaveProvider16(_refAudioReader);
-
-            _refWaveOut = new WaveOut();
-            _refWaveOut.Init(waveProvider);
-            _refWaveOut.PlaybackStopped += (_, _) => Dispatcher.Invoke(() =>
-            {
-                BtnPlayRefAudio.Content = "▶ Play Ref";
-                StopReferencePlayback();
-            });
-
-            _refWaveOut.Play();
-            BtnPlayRefAudio.Content = "⏸ Pause Ref";
+            bool playing = _refPlayer.TogglePlayPause(fullPath);
+            BtnPlayRefAudio.Content = playing ? "⏸ Pause Ref" : "▶ Play Ref";
         }
         catch (Exception ex)
         {
             MessageBox.Show($"Could not play reference audio:\n{ex.Message}", "Playback Error",
                 MessageBoxButton.OK, MessageBoxImage.Error);
-            StopReferencePlayback();
-        }
-    }
-
-    private void StopReferencePlayback()
-    {
-        if (_refWaveOut != null)
-        {
-            _refWaveOut.Stop();
-            _refWaveOut.Dispose();
-            _refWaveOut = null;
-        }
-        if (_refAudioReader != null)
-        {
-            _refAudioReader.Dispose();
-            _refAudioReader = null;
-        }
-        if (BtnPlayRefAudio != null)
-        {
+            _refPlayer.Stop();
             BtnPlayRefAudio.Content = "▶ Play Ref";
         }
     }
@@ -220,11 +232,8 @@ public partial class MainWindow : Window
 
     private async Task LoadModelsAsync()
     {
-        string modelDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Models");
-        if (!Directory.Exists(modelDir))
-            modelDir = Path.Combine(Directory.GetCurrentDirectory(), "Models");
-
-        if (!Directory.Exists(modelDir))
+        string? modelDir = FindModelsDirectory();
+        if (modelDir == null)
         {
             TxtStatus.Text = "⚠ Models directory not found. Place ONNX models in the 'Models' folder.";
             AppendLog("ERROR: Models directory not found.");
@@ -245,6 +254,7 @@ public partial class MainWindow : Window
         try
         {
             _engine = await Task.Run(() => new IndicF5Engine(modelDir, progress));
+            TxtSteps.Text = _engine.NumSteps.ToString();
             TxtStatus.Text = "✓ Models loaded — ready to generate speech.";
             SetStageBadge("READY", Color.FromRgb(107, 203, 119));
             BtnGenerate.IsEnabled = true;
@@ -264,10 +274,11 @@ public partial class MainWindow : Window
 
     private async void BtnGenerate_Click(object sender, RoutedEventArgs e)
     {
-        if (_engine == null) return;
+        if (_engine == null)
+            return;
 
         string text = TxtInput.Text.Trim();
-        string refAudioPath = TxtRefAudio.Text.Trim();
+        string refAudioPath = ResolvePath(TxtRefAudio.Text.Trim());
         string refText = TxtRefText.Text.Trim();
 
         if (string.IsNullOrEmpty(text))
@@ -289,34 +300,91 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Configure engine
         _engine.Speed = (float)SliderSpeed.Value;
-        var selectedSteps = (CmbSteps.SelectedItem as System.Windows.Controls.ComboBoxItem)?.Content?.ToString();
-        _engine.NumSteps = int.TryParse(selectedSteps, out int steps) ? steps : 32;
 
-        // UI state: generating
-        StopGeneratedPlayback();
-        StopReferencePlayback();
-        _generatedAudio = null;
+        ResetOutputForNewRun();
         SetGeneratingUI(true);
         ClearLog();
 
         ProgressBarOverall.Value = 0;
         TxtOverallPercent.Text = "0%";
         TxtBatchStepInfo.Text = "Initializing speech generation pipeline...";
-        TxtTimeMetrics.Text = "Elapsed: 00:00";
+        TxtTimeMetrics.Text = "Elapsed: 0:00";
         SetStageBadge("STARTING", Color.FromRgb(157, 107, 255));
 
         _cts = new CancellationTokenSource();
         var sw = Stopwatch.StartNew();
+        var progress = CreateProgressReporter(sw);
 
-        var progress = new Progress<GenerationProgress>(p =>
+        try
+        {
+            var generationTask = Task.Run(() =>
+                _engine.Generate(text, refAudioPath, refText, progress, _cts.Token));
+            _generationTask = generationTask;
+            float[] audio = await generationTask;
+            sw.Stop();
+
+            NormalizeOutputIfNeeded(audio);
+            _generatedAudio = audio;
+            _generatedSampleRate = _engine.SampleRate;
+
+            string tempPath = Path.Combine(Path.GetTempPath(), $"indicf5_{Guid.NewGuid():N}.wav");
+            WavWriter.Save(tempPath, audio, sampleRate: _generatedSampleRate);
+            _generatedWavPath = tempPath;
+
+            double durationSec = audio.Length / (double)_generatedSampleRate;
+            ProgressBarOverall.Value = 100;
+            TxtOverallPercent.Text = "100%";
+            SetStageBadge("COMPLETE", Color.FromRgb(107, 203, 119));
+            TxtBatchStepInfo.Text = $"✓ Synthesized {durationSec:F2}s of audio in {sw.Elapsed.TotalSeconds:F1}s";
+            TxtTimeMetrics.Text = $"Total Time: {FormatTime(sw.Elapsed.TotalSeconds)}";
+            TxtStatus.Text = $"✓ Done! {durationSec:F2}s audio generated in {sw.Elapsed.TotalSeconds:F1}s";
+            AppendLog($"✓ Generation complete: {durationSec:F2}s audio in {sw.Elapsed.TotalSeconds:F1}s");
+
+            TxtPlayDuration.Text = FormatTime(durationSec);
+            SliderPosition.Maximum = Math.Max(durationSec, 0.01);
+        }
+        catch (OperationCanceledException)
+        {
+            sw.Stop();
+            SetStageBadge("CANCELLED", Color.FromRgb(255, 107, 107));
+            AppendLog("⚠ Generation cancelled by user.");
+            TxtStatus.Text = "Generation cancelled.";
+            TxtBatchStepInfo.Text = "Synthesis aborted by user.";
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            SetStageBadge("ERROR", Color.FromRgb(255, 107, 107));
+            AppendLog($"ERROR: {ex.Message}");
+            TxtStatus.Text = $"✗ Error: {ex.Message}";
+            TxtBatchStepInfo.Text = $"Error: {ex.Message}";
+            if (!_closePending)
+            {
+                MessageBox.Show($"Generation failed:\n{ex.Message}", "Error",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            _generationTask = null;
+            _cts?.Dispose();
+            _cts = null;
+            SetGeneratingUI(false);
+
+            if (_closePending)
+                Close();
+        }
+    }
+
+    private Progress<GenerationProgress> CreateProgressReporter(Stopwatch sw)
+    {
+        return new Progress<GenerationProgress>(p =>
         {
             double overallPct = p.OverallPercent;
             ProgressBarOverall.Value = overallPct;
             TxtOverallPercent.Text = $"{overallPct:F0}%";
 
-            // Elapsed and ETA calculation
             double elapsedSec = sw.Elapsed.TotalSeconds;
             string elapsedStr = FormatTime(elapsedSec);
             string timeInfo = $"Elapsed: {elapsedStr}";
@@ -330,12 +398,13 @@ public partial class MainWindow : Window
 
             TxtTimeMetrics.Text = timeInfo;
 
-            // Stage badge & batch details
             switch (p.Stage)
             {
                 case "Preprocessing":
                     SetStageBadge("PREPROCESS", Color.FromRgb(255, 179, 71));
-                    TxtBatchStepInfo.Text = $"Batch {p.CurrentBatch} of {p.TotalBatches} • Preprocessing audio & text";
+                    TxtBatchStepInfo.Text = p.CurrentBatch <= 0
+                        ? $"Preparing {p.TotalBatches} batch(es)..."
+                        : $"Batch {p.CurrentBatch} of {p.TotalBatches} • Preprocessing audio & text";
                     break;
 
                 case "Diffusion":
@@ -362,105 +431,27 @@ public partial class MainWindow : Window
             TxtStatus.Text = $"Generating speech... ({overallPct:F0}% overall • {elapsedStr} elapsed)";
             AppendLog(p.Message);
         });
-
-        try
-        {
-            float[] audio = await Task.Run(() =>
-                _engine.Generate(text, refAudioPath, refText, progress, _cts.Token));
-
-            sw.Stop();
-
-            // Normalize
-            if (audio.Length > 0)
-            {
-                float maxAbs = audio.Max(x => MathF.Abs(x));
-                if (maxAbs > 1.0f)
-                    for (int i = 0; i < audio.Length; i++)
-                        audio[i] /= maxAbs;
-            }
-
-            _generatedAudio = audio;
-
-            // Save temporary WAV
-            string tempPath = Path.Combine(Path.GetTempPath(), "indicf5_output.wav");
-            WavWriter.Save(tempPath, audio, sampleRate: 24000);
-            _generatedWavPath = tempPath;
-
-            ProgressBarOverall.Value = 100;
-            TxtOverallPercent.Text = "100%";
-            SetStageBadge("COMPLETE", Color.FromRgb(107, 203, 119));
-            double durationSec = audio.Length / 24000.0;
-            TxtBatchStepInfo.Text = $"✓ Synthesized {durationSec:F2}s of audio in {sw.Elapsed.TotalSeconds:F1}s";
-            TxtTimeMetrics.Text = $"Total Time: {FormatTime(sw.Elapsed.TotalSeconds)}";
-            TxtStatus.Text = $"✓ Done! {durationSec:F2}s audio generated in {sw.Elapsed.TotalSeconds:F1}s";
-            AppendLog($"✓ Generation complete: {durationSec:F2}s audio in {sw.Elapsed.TotalSeconds:F1}s");
-
-            // Enable playback
-            BtnPlay.IsEnabled = true;
-            BtnStop.IsEnabled = true;
-            BtnSaveAs.IsEnabled = true;
-            SliderPosition.IsEnabled = true;
-            TxtPlayDuration.Text = FormatTime(durationSec);
-        }
-        catch (OperationCanceledException)
-        {
-            sw.Stop();
-            SetStageBadge("CANCELLED", Color.FromRgb(255, 107, 107));
-            AppendLog("⚠ Generation cancelled by user.");
-            TxtStatus.Text = "Generation cancelled.";
-            TxtBatchStepInfo.Text = "Synthesis aborted by user.";
-        }
-        catch (Exception ex)
-        {
-            sw.Stop();
-            SetStageBadge("ERROR", Color.FromRgb(255, 107, 107));
-            AppendLog($"ERROR: {ex.Message}");
-            TxtStatus.Text = $"✗ Error: {ex.Message}";
-            TxtBatchStepInfo.Text = $"Error: {ex.Message}";
-            MessageBox.Show($"Generation failed:\n{ex.Message}", "Error",
-                MessageBoxButton.OK, MessageBoxImage.Error);
-        }
-        finally
-        {
-            SetGeneratingUI(false);
-            _cts?.Dispose();
-            _cts = null;
-        }
     }
 
     private void BtnCancel_Click(object sender, RoutedEventArgs e)
     {
+        BtnCancel.IsEnabled = false;
         _cts?.Cancel();
     }
 
     private void BtnClear_Click(object sender, RoutedEventArgs e)
     {
-        // Stop any active audio playback
-        StopGeneratedPlayback();
-        StopReferencePlayback();
+        if (_generationTask is { IsCompleted: false })
+            return;
 
-        // Clear input text
+        ResetOutputForNewRun();
         TxtInput.Text = "";
-
-        // Reset progress indicators
         ProgressBarOverall.Value = 0;
         TxtOverallPercent.Text = "0%";
         TxtBatchStepInfo.Text = "Ready to synthesize.";
         TxtTimeMetrics.Text = "";
         SetStageBadge("READY", Color.FromRgb(107, 203, 119));
 
-        // Reset generated audio state
-        _generatedAudio = null;
-        _generatedWavPath = null;
-        BtnPlay.IsEnabled = false;
-        BtnStop.IsEnabled = false;
-        BtnSaveAs.IsEnabled = false;
-        SliderPosition.Value = 0;
-        SliderPosition.IsEnabled = false;
-        TxtPlayPosition.Text = "0:00";
-        TxtPlayDuration.Text = "0:00";
-
-        // Clear logs and show reset notification
         ClearLog();
         AppendLog("Session cleared and reset. Ready for new input.");
 
@@ -474,15 +465,59 @@ public partial class MainWindow : Window
         TxtInput.Focus();
     }
 
+    private void ResetOutputForNewRun()
+    {
+        StopGeneratedPlayback();
+        _refPlayer.Stop();
+        BtnPlayRefAudio.Content = "▶ Play Ref";
+
+        _generatedAudio = null;
+        DeleteTempWav();
+
+        BtnPlay.IsEnabled = false;
+        BtnStop.IsEnabled = false;
+        BtnSaveAs.IsEnabled = false;
+        SliderPosition.IsEnabled = false;
+        SetSliderValueSafely(0);
+        TxtPlayPosition.Text = "0:00";
+        TxtPlayDuration.Text = "0:00";
+    }
+
+    private void DeleteTempWav()
+    {
+        if (_generatedWavPath == null)
+            return;
+        try
+        {
+            if (File.Exists(_generatedWavPath))
+                File.Delete(_generatedWavPath);
+        }
+        catch
+        {
+        }
+        _generatedWavPath = null;
+    }
+
     private void SetGeneratingUI(bool generating)
     {
-        BtnGenerate.IsEnabled = !generating;
+        BtnGenerate.IsEnabled = !generating && _engine != null;
         BtnCancel.Visibility = generating ? Visibility.Visible : Visibility.Collapsed;
+        BtnCancel.IsEnabled = generating;
+        BtnClear.IsEnabled = !generating;
+        BtnClearText.IsEnabled = !generating;
+        BtnBrowseAudio.IsEnabled = !generating;
+        BtnPlayRefAudio.IsEnabled = !generating && _isRefAudioValid;
+
         TxtInput.IsEnabled = !generating;
         TxtRefAudio.IsEnabled = !generating;
         TxtRefText.IsEnabled = !generating;
         SliderSpeed.IsEnabled = !generating;
-        CmbSteps.IsEnabled = !generating;
+
+        bool hasOutput = !generating && _generatedAudio != null && _generatedWavPath != null && File.Exists(_generatedWavPath);
+        BtnPlay.IsEnabled = hasOutput;
+        BtnStop.IsEnabled = hasOutput;
+        BtnSaveAs.IsEnabled = hasOutput;
+        SliderPosition.IsEnabled = hasOutput;
     }
 
     private void SetStageBadge(string text, Color color)
@@ -500,54 +535,39 @@ public partial class MainWindow : Window
 
     private void BtnPlay_Click(object sender, RoutedEventArgs e)
     {
-        if (_generatedWavPath == null || !File.Exists(_generatedWavPath)) return;
-
-        if (_waveOut?.PlaybackState == PlaybackState.Playing)
-        {
-            _waveOut.Pause();
-            BtnPlay.Content = "▶";
+        if (_generatedWavPath == null || !File.Exists(_generatedWavPath))
             return;
-        }
 
-        if (_waveOut?.PlaybackState == PlaybackState.Paused)
+        if (_genPlayer.State == PlaybackState.Stopped)
         {
-            _waveOut.Play();
-            BtnPlay.Content = "⏸";
-            return;
+            _refPlayer.Stop();
+            BtnPlayRefAudio.Content = "▶ Play Ref";
         }
-
-        // Start fresh playback
-        StopReferencePlayback();
-        StopGeneratedPlayback();
 
         try
         {
-            _genAudioReader = new AudioFileReader(_generatedWavPath);
-            var waveProvider = new SampleToWaveProvider16(_genAudioReader);
-
-            _waveOut = new WaveOut();
-            _waveOut.Init(waveProvider);
-            _waveOut.PlaybackStopped += (_, _) => Dispatcher.Invoke(() =>
+            double? startAt = null;
+            if (_genPlayer.State == PlaybackState.Stopped)
             {
-                BtnPlay.Content = "▶";
+                double sliderSec = SliderPosition.Value;
+                if (sliderSec > 0 && sliderSec < SliderPosition.Maximum - 0.05)
+                    startAt = sliderSec;
+                else
+                    SetSliderValueSafely(0);
+            }
+
+            bool playing = _genPlayer.TogglePlayPause(_generatedWavPath, startAt);
+            BtnPlay.Content = playing ? "⏸" : "▶";
+
+            if (playing)
+            {
+                SliderPosition.Maximum = Math.Max(_genPlayer.TotalTime.TotalSeconds, 0.01);
+                EnsurePlaybackTimerRunning();
+            }
+            else
+            {
                 _playbackTimer?.Stop();
-            });
-
-            SliderPosition.Maximum = _genAudioReader.TotalTime.TotalSeconds;
-            _waveOut.Play();
-            BtnPlay.Content = "⏸";
-
-            // Playback position timer
-            _playbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
-            _playbackTimer.Tick += (_, _) =>
-            {
-                if (_genAudioReader != null && !_isUserDragging)
-                {
-                    SliderPosition.Value = _genAudioReader.CurrentTime.TotalSeconds;
-                    TxtPlayPosition.Text = FormatTime(_genAudioReader.CurrentTime.TotalSeconds);
-                }
-            };
-            _playbackTimer.Start();
+            }
         }
         catch (Exception ex)
         {
@@ -557,41 +577,59 @@ public partial class MainWindow : Window
         }
     }
 
+    private void EnsurePlaybackTimerRunning()
+    {
+        if (_playbackTimer == null)
+        {
+            _playbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+            _playbackTimer.Tick += (_, _) =>
+            {
+                if (_genPlayer.State != PlaybackState.Stopped && !_isUserDragging)
+                {
+                    double pos = _genPlayer.CurrentTime.TotalSeconds;
+                    SetSliderValueSafely(pos);
+                    TxtPlayPosition.Text = FormatTime(pos);
+                }
+            };
+        }
+        _playbackTimer.Start();
+    }
+
     private void BtnStop_Click(object sender, RoutedEventArgs e)
     {
         StopGeneratedPlayback();
-        SliderPosition.Value = 0;
+        SetSliderValueSafely(0);
         TxtPlayPosition.Text = "0:00";
     }
 
     private void StopGeneratedPlayback()
     {
         _playbackTimer?.Stop();
-        _playbackTimer = null;
-
-        if (_waveOut != null)
-        {
-            _waveOut.Stop();
-            _waveOut.Dispose();
-            _waveOut = null;
-        }
-        if (_genAudioReader != null)
-        {
-            _genAudioReader.Dispose();
-            _genAudioReader = null;
-        }
+        _genPlayer.Stop();
         if (BtnPlay != null)
-        {
             BtnPlay.Content = "▶";
-        }
     }
 
     private void SliderPosition_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        if (_genAudioReader != null && _isUserDragging)
+        if (_isUpdatingSlider)
+            return;
+
+        TxtPlayPosition.Text = FormatTime(SliderPosition.Value);
+        if (!_isUserDragging && _genPlayer.IsLoaded)
+            _genPlayer.Seek(SliderPosition.Value);
+    }
+
+    private void SetSliderValueSafely(double value)
+    {
+        _isUpdatingSlider = true;
+        try
         {
-            _genAudioReader.CurrentTime = TimeSpan.FromSeconds(SliderPosition.Value);
-            TxtPlayPosition.Text = FormatTime(SliderPosition.Value);
+            SliderPosition.Value = Math.Clamp(value, SliderPosition.Minimum, SliderPosition.Maximum);
+        }
+        finally
+        {
+            _isUpdatingSlider = false;
         }
     }
 
@@ -607,15 +645,13 @@ public partial class MainWindow : Window
             Title = "Select Reference Audio Recording"
         };
         if (dlg.ShowDialog() == true)
-        {
             TxtRefAudio.Text = dlg.FileName;
-            ValidateReferenceAudio(dlg.FileName);
-        }
     }
 
     private void BtnSaveAs_Click(object sender, RoutedEventArgs e)
     {
-        if (_generatedAudio == null) return;
+        if (_generatedAudio == null)
+            return;
 
         var dlg = new SaveFileDialog
         {
@@ -628,7 +664,7 @@ public partial class MainWindow : Window
         {
             try
             {
-                WavWriter.Save(dlg.FileName, _generatedAudio, sampleRate: 24000);
+                WavWriter.Save(dlg.FileName, _generatedAudio, sampleRate: _generatedSampleRate);
                 AppendLog($"Saved output: {dlg.FileName}");
                 TxtStatus.Text = $"✓ Saved to {dlg.FileName}";
             }
@@ -647,13 +683,84 @@ public partial class MainWindow : Window
     private void AppendLog(string message)
     {
         string timestamp = DateTime.Now.ToString("HH:mm:ss");
-        TxtLog.Text += $"[{timestamp}] {message}\n";
+        if (TxtLog.Inlines.Count >= MaxLogLines && TxtLog.Inlines.FirstInline != null)
+            TxtLog.Inlines.Remove(TxtLog.Inlines.FirstInline);
+        TxtLog.Inlines.Add(new Run($"[{timestamp}] {message}\n"));
         LogScroller.ScrollToEnd();
     }
 
     private void ClearLog()
     {
-        TxtLog.Text = "";
+        TxtLog.Inlines.Clear();
+    }
+
+    private static void NormalizeOutputIfNeeded(float[] audio)
+    {
+        if (audio.Length == 0)
+            return;
+
+        float maxAbs = 0f;
+        for (int i = 0; i < audio.Length; i++)
+        {
+            float abs = MathF.Abs(audio[i]);
+            if (float.IsFinite(abs) && abs > maxAbs)
+                maxAbs = abs;
+        }
+
+        if (maxAbs > 1.0f)
+        {
+            for (int i = 0; i < audio.Length; i++)
+                audio[i] /= maxAbs;
+        }
+    }
+
+    private static string ResolvePath(string path)
+    {
+        string trimmed = path.Trim().Trim('"');
+        if (string.IsNullOrEmpty(trimmed))
+            return trimmed;
+        return Path.IsPathRooted(trimmed)
+            ? trimmed
+            : Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), trimmed));
+    }
+
+    private static string? FindModelsDirectory()
+    {
+        foreach (string root in EnumerateSearchRoots())
+        {
+            string candidate = Path.Combine(root, "Models");
+            if (File.Exists(Path.Combine(candidate, "F5_Metadata.onnx")))
+                return candidate;
+        }
+        return null;
+    }
+
+    private static string? FindExistingFile(params string[] relativeCandidates)
+    {
+        foreach (string root in EnumerateSearchRoots())
+        {
+            foreach (string rel in relativeCandidates)
+            {
+                string candidate = Path.GetFullPath(Path.Combine(root, rel));
+                if (File.Exists(candidate))
+                    return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static IEnumerable<string> EnumerateSearchRoots()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string start in new[] { AppDomain.CurrentDomain.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            var dir = new DirectoryInfo(start);
+            for (int depth = 0; depth < 5 && dir != null; depth++, dir = dir.Parent)
+            {
+                if (seen.Add(dir.FullName))
+                    yield return dir.FullName;
+            }
+        }
     }
 
     private static string FormatTime(double seconds)
